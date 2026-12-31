@@ -48,7 +48,8 @@ import org.json.JSONObject
 class AuthActions(
     val logout: () -> Unit,
     val themeMode: () -> ThemeMode,
-    val setThemeMode: (ThemeMode) -> Unit
+    val setThemeMode: (ThemeMode) -> Unit,
+    val refreshSession: () -> Unit
 )
 
 private sealed interface AuthScreen {
@@ -74,6 +75,21 @@ fun AuthGate(
             core.api.logoutRaw()
             core.clearSessionData()
             screen = AuthScreen.Login
+        }
+    }
+
+    val refreshSessionAction: () -> Unit = {
+        scope.launch {
+            try {
+                val raw = core.api.getSessionRaw()
+                val updated = parseSession(raw)
+                if (updated.authenticated) {
+                    core.cacheSessionRaw(raw)
+                    screen = if (updated.mustChangePassword) AuthScreen.ChangePassword(updated) else AuthScreen.Main(updated)
+                }
+            } catch (_: Exception) {
+                // Keep the current session screen on transient failures.
+            }
         }
     }
 
@@ -146,7 +162,8 @@ fun AuthGate(
                     setThemeMode = {
                         themeMode = it
                         core.setThemeMode(it)
-                    }
+                    },
+                    refreshSession = refreshSessionAction
                 )
             )
         }

@@ -16,13 +16,16 @@ import com.grocerysuite.core.model.MetaInfo
 import com.grocerysuite.core.model.RedFlagItem
 import com.grocerysuite.core.model.ReferenceProduct
 import com.grocerysuite.core.model.SessionInfo
+import com.grocerysuite.core.model.ShortDateItem
 import com.grocerysuite.core.model.auditStockBody
 import com.grocerysuite.core.model.createEntryBody
 import com.grocerysuite.core.model.dayBuckets
 import com.grocerysuite.core.model.deleteEntryBody
+import com.grocerysuite.core.model.deliverySplitBody
 import com.grocerysuite.core.model.groupEntries
 import com.grocerysuite.core.model.int
 import com.grocerysuite.core.model.inventoryCheckBody
+import com.grocerysuite.core.model.isShortDatedDate
 import com.grocerysuite.core.model.newOpId
 import com.grocerysuite.core.model.parseCheckResult
 import com.grocerysuite.core.model.parseEntries
@@ -32,7 +35,9 @@ import com.grocerysuite.core.model.parseMeta
 import com.grocerysuite.core.model.parseReferenceProduct
 import com.grocerysuite.core.model.patchEntryBody
 import com.grocerysuite.core.model.redFlagItems
+import com.grocerysuite.core.model.restoreTrashBody
 import com.grocerysuite.core.model.setNoteBody
+import com.grocerysuite.core.model.shortDateItems
 import com.grocerysuite.core.model.str
 import com.grocerysuite.core.model.undoBody
 import com.grocerysuite.core.outbox.OutboxFlushResult
@@ -51,8 +56,21 @@ enum class EntryFilter(val label: String) {
     EXPIRING("Expiring ≤3d"),
     EXPIRED("Expired"),
     SHELF("Shelf only"),
-    BACKSTOCK("Backstock only")
+    BACKSTOCK("Backstock only"),
+    THROWN("Thrown away")
 }
+
+data class ActivityItem(
+    val id: Int,
+    val at: String,
+    val actor: String,
+    val actorRole: String,
+    val device: String,
+    val action: String,
+    val dbSlug: String,
+    val target: String,
+    val detail: String
+)
 
 data class SpoilageUiState(
     val loading: Boolean = true,
@@ -61,6 +79,7 @@ data class SpoilageUiState(
     val groups: List<GroupedEntry> = emptyList(),
     val meta: MetaInfo = MetaInfo(today = LocalDate.now().toString(), tz = "America/New_York"),
     val redFlags: List<RedFlagItem> = emptyList(),
+    val shortDateFlags: List<ShortDateItem> = emptyList(),
     val buckets: List<DayBucket> = emptyList(),
     val search: String = "",
     val filter: EntryFilter = EntryFilter.ALL,
@@ -75,8 +94,18 @@ data class SpoilageUiState(
     val history: List<HistoryEntry> = emptyList(),
     val historyError: String? = null,
     val scanProduct: ReferenceProduct? = null,
+    val unknownUpc: String? = null,
     val busy: Boolean = false,
-    val expiryAlertsEnabled: Boolean = false
+    val expiryAlertsEnabled: Boolean = false,
+    val trashOpen: Boolean = false,
+    val trashLoading: Boolean = false,
+    val trashBusy: Boolean = false,
+    val trashEntries: List<EntryLot> = emptyList(),
+    val trashSelected: Set<Long> = emptySet(),
+    val trashError: String? = null,
+    val activityLoading: Boolean = false,
+    val activityEntries: List<ActivityItem> = emptyList(),
+    val activityError: String? = null
 ) {
     val totalRemaining: Int get() = groups.sumOf { it.remaining }
     val totalWaste: Int get() = entries.sumOf { it.thrownAway }
@@ -117,6 +146,8 @@ class SpoilageViewModel(app: Application) : AndroidViewModel(app) {
     private val canWrite get() = permissions?.canWriteSpoilage == true
     private val canDelete get() = permissions?.canDeleteSpoilage == true
     private val canAudit get() = permissions?.canAuditStock == true
+    private val canResetStock get() = permissions?.canResetStock == true
+    private val canRemoveStock get() = permissions?.canRemoveStock == true
 
     fun bind(info: SessionInfo) {
         session = info
@@ -174,6 +205,7 @@ class SpoilageViewModel(app: Application) : AndroidViewModel(app) {
     private fun applyData(meta: MetaInfo, entries: List<EntryLot>, offline: Boolean) {
         val groups = groupEntries(entries, meta.today)
         val flags = redFlagItems(groups, meta)
+        val shortFlags = shortDateItems(entries, meta.today)
         val buckets = dayBuckets(groups, meta)
         _ui.update { st ->
             st.copy(
@@ -183,6 +215,7 @@ class SpoilageViewModel(app: Application) : AndroidViewModel(app) {
                 groups = groups,
                 meta = meta,
                 redFlags = flags,
+                shortDateFlags = shortFlags,
                 buckets = buckets,
                 selectedKey = st.selectedKey?.takeIf { key -> groups.any { it.key == key } },
                 offline = offline,
@@ -209,6 +242,46 @@ class SpoilageViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(filter = filter) }
     }
 
+    fun clearFilters() {
+        _ui.update { it.copy(search = "", filter = EntryFilter.ALL) }
+    }
+
+    suspend fun apiCall(method: String, path: String, body: JSONObject? = null): JSONObject =
+        core.api.execute(method, path, body)
+
+    // ---------------------------------------------------------- activity log
+
+    fun loadActivity() {
+        if (!core.network.isOnline()) {
+            _ui.update { it.copy(activityLoading = false, activityEntries = emptyList(), activityError = "Activity log needs a connection.") }
+            return
+        }
+        _ui.update { it.copy(activityLoading = true, activityError = null) }
+        viewModelScope.launch {
+            try {
+                val raw = core.api.execute("GET", "api/activity?limit=30")
+                val arr = raw.optJSONArray("entries")
+                val list = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    ActivityItem(
+                        id = o.int("id"),
+                        at = o.str("at"),
+                        actor = o.str("actor"),
+                        actorRole = o.str("actor_role"),
+                        device = o.str("device"),
+                        action = o.str("action"),
+                        dbSlug = o.str("db_slug"),
+                        target = o.str("target"),
+                        detail = o.str("detail")
+                    )
+                }
+                _ui.update { it.copy(activityLoading = false, activityEntries = list, activityError = null) }
+            } catch (e: Exception) {
+                _ui.update { it.copy(activityLoading = false, activityError = friendly(e)) }
+            }
+        }
+    }
+
     fun refresh() {
         loadData(showLoading = false)
     }
@@ -233,8 +306,16 @@ class SpoilageViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(message = null) }
     }
 
+    fun showMessage(text: String) {
+        _ui.update { it.copy(message = text) }
+    }
+
     fun clearScanProduct() {
         _ui.update { it.copy(scanProduct = null) }
+    }
+
+    fun clearUnknownProduct() {
+        _ui.update { it.copy(unknownUpc = null) }
     }
 
     fun setExpiryAlertsEnabled(enabled: Boolean) {
@@ -286,7 +367,10 @@ class SpoilageViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: ApiException) {
                 if (e.status == 404) {
                     _ui.update {
-                        it.copy(message = "$code is not in the reference catalog — add it in Barcode Inventory first.")
+                        it.copy(
+                            unknownUpc = code,
+                            message = "$code is not in the reference catalog — add it in Barcode Inventory first."
+                        )
                     }
                 } else {
                     _ui.update { it.copy(message = e.message) }
@@ -302,11 +386,10 @@ class SpoilageViewModel(app: Application) : AndroidViewModel(app) {
     // -------------------------------------------------------------- delivery entry
 
     fun createEntry(
-        upc: String,
+        product: ReferenceProduct,
         expirationDate: String,
-        quantity: Int,
-        location: String,
-        thrownAway: Int? = null,
+        shelf: Int,
+        backstock: Int,
         note: String? = null,
         onDone: (Boolean, String?) -> Unit
     ) {
@@ -314,8 +397,12 @@ class SpoilageViewModel(app: Application) : AndroidViewModel(app) {
             onDone(false, "Read-only accounts cannot add spoilage entries.")
             return
         }
+        if (shelf < 0 || backstock < 0 || shelf + backstock <= 0) {
+            onDone(false, "Enter shelf stock or backstock units (at least one must be more than 0).")
+            return
+        }
         val opId = newOpId()
-        val body = createEntryBody(upc, expirationDate, quantity, location, thrownAway, note, opId)
+        val body = deliverySplitBody(product.upc, expirationDate, shelf, backstock, note, opId)
         val path = "api/expirations"
         viewModelScope.launch {
             _ui.update { it.copy(busy = true) }
@@ -324,20 +411,65 @@ class SpoilageViewModel(app: Application) : AndroidViewModel(app) {
                 val raw = core.api.execute("POST", path, body)
                 val result = parseEntryResult(raw)
                 val inv = inventoryMessage(result.inventory)
+                val splitBits = buildList {
+                    if (shelf > 0) add("Shelf $shelf")
+                    if (backstock > 0) add("Backstock $backstock")
+                }
                 _ui.update {
                     it.copy(
                         scanProduct = null,
-                        message = "Logged $upc — expires $expirationDate · qty $quantity · $location$inv"
+                        message = "Logged: ${product.title.ifBlank { product.upc }} — expires $expirationDate · ${splitBits.joinToString(" · ")} [${product.source}]$inv"
                     )
                 }
                 loadData(showLoading = false)
                 onDone(true, null)
             } catch (e: NetworkException) {
-                core.outbox.enqueueWithId("POST", path, body, opId)
+                // Queue one legacy delivery op per non-zero location (web parity) and show
+                // optimistic pending lots until the outbox flushes.
+                val now = java.time.Instant.now().toString()
+                val mergedNote = note?.trim().orEmpty()
+                val shortDated = isShortDatedDate(expirationDate, ui.value.meta.today)
+                val tempEntries = mutableListOf<EntryLot>()
+                var seq = 0
+                for ((loc, qty) in listOf("shelf" to shelf, "backstock" to backstock)) {
+                    if (qty <= 0) continue
+                    val legOpId = newOpId()
+                    val legBody = createEntryBody(product.upc, expirationDate, qty, loc, note = mergedNote.ifEmpty { null }, opId = legOpId)
+                    core.outbox.enqueueWithId("POST", path, legBody, legOpId)
+                    val tempId = -(System.nanoTime() % 800_000_000L + 1000L) - seq
+                    seq += 1
+                    tempEntries.add(
+                        EntryLot(
+                            id = tempId,
+                            upc = product.upc,
+                            expirationDate = expirationDate,
+                            quantity = qty,
+                            sourceDb = product.source,
+                            location = loc,
+                            entryMode = "delivery",
+                            note = mergedNote,
+                            recordedAt = now,
+                            updatedAt = now,
+                            title = product.title,
+                            brand = product.brand,
+                            category = product.category,
+                            size = product.size,
+                            source = product.source,
+                            remainingQuantity = qty,
+                            shortDated = shortDated
+                        )
+                    )
+                }
+                val st = _ui.value
+                applyData(st.meta, st.entries + tempEntries, offline = st.offline)
+                val splitBits = buildList {
+                    if (shelf > 0) add("Shelf $shelf")
+                    if (backstock > 0) add("Backstock $backstock")
+                }
                 _ui.update {
                     it.copy(
                         scanProduct = null,
-                        message = "Offline — delivery check-in queued for sync."
+                        message = "Offline — ${product.title.ifBlank { product.upc }} (${splitBits.joinToString(" · ")}) queued for sync."
                     )
                 }
                 onDone(true, null)
@@ -362,6 +494,10 @@ class SpoilageViewModel(app: Application) : AndroidViewModel(app) {
     ) {
         if (!canWrite) {
             onDone(false, "Read-only accounts cannot amend spoilage stock.")
+            return
+        }
+        if (!canResetStock) {
+            onDone(false, "Your account does not have permission to reset or override stock counts.")
             return
         }
         if (!core.network.isOnline()) {
@@ -405,6 +541,14 @@ class SpoilageViewModel(app: Application) : AndroidViewModel(app) {
     fun patchEntry(entry: EntryLot, changed: JSONObject, baseFields: JSONObject) {
         if (!canWrite) {
             _ui.update { it.copy(message = "Your permission level cannot edit spoilage entries.") }
+            return
+        }
+        if (entry.id < 0) {
+            _ui.update { it.copy(message = "This queued delivery hasn't synced yet — sync before editing it.") }
+            return
+        }
+        if (changed.has("thrown_away") && changed.int("thrown_away") > 0 && !canRemoveStock) {
+            _ui.update { it.copy(message = "Your account does not have permission to remove stock by throwing units away.") }
             return
         }
         val opId = newOpId()
@@ -514,6 +658,10 @@ class SpoilageViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteEntry(entry: EntryLot) {
         if (!canDelete) {
             _ui.update { it.copy(message = "Admin permission is required to delete expiration entries.") }
+            return
+        }
+        if (entry.id < 0) {
+            _ui.update { it.copy(message = "This queued delivery hasn't synced yet — sync before deleting it.") }
             return
         }
         val opId = newOpId()
@@ -644,6 +792,10 @@ class SpoilageViewModel(app: Application) : AndroidViewModel(app) {
             onDone(false, "Admin permission is required to audit stock.")
             return
         }
+        if (!canResetStock) {
+            onDone(false, "Your account needs Audit stock and Reset/override stock permissions to audit stock.")
+            return
+        }
         if (!core.network.isOnline()) {
             val msg = "Audit stock requires a connection."
             _ui.update { it.copy(message = msg) }
@@ -721,6 +873,116 @@ class SpoilageViewModel(app: Application) : AndroidViewModel(app) {
                 _ui.update { it.copy(historyLoading = false, historyError = e.message) }
             } catch (e: Exception) {
                 _ui.update { it.copy(historyLoading = false, historyError = friendly(e)) }
+            }
+        }
+    }
+
+    // --------------------------------------------------------------- trash can
+
+    fun openTrash() {
+        if (!canDelete) {
+            _ui.update { it.copy(message = "Admin permission is required to open the Trash can.") }
+            return
+        }
+        if (!core.network.isOnline()) {
+            _ui.update { it.copy(message = "Trash needs a connection.") }
+            return
+        }
+        _ui.update {
+            it.copy(
+                trashOpen = true,
+                trashLoading = false,
+                trashBusy = false,
+                trashEntries = emptyList(),
+                trashSelected = emptySet(),
+                trashError = null
+            )
+        }
+        loadTrashEntries()
+    }
+
+    private fun loadTrashEntries() {
+        _ui.update { it.copy(trashLoading = true, trashError = null) }
+        viewModelScope.launch {
+            try {
+                val fetched = core.api.getTrash()
+                _ui.update {
+                    it.copy(
+                        trashLoading = false,
+                        trashEntries = fetched.data,
+                        trashSelected = emptySet(),
+                        trashError = null
+                    )
+                }
+            } catch (e: Exception) {
+                _ui.update {
+                    it.copy(
+                        trashLoading = false,
+                        trashEntries = emptyList(),
+                        trashSelected = emptySet(),
+                        trashError = if (e is NetworkException) "Trash needs a connection." else friendly(e)
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeTrash() {
+        _ui.update { it.copy(trashOpen = false, trashError = null) }
+    }
+
+    fun toggleTrashSelected(id: Long) {
+        _ui.update {
+            val next = it.trashSelected.toMutableSet()
+            if (!next.add(id)) next.remove(id)
+            it.copy(trashSelected = next)
+        }
+    }
+
+    fun restoreTrash() {
+        val st = _ui.value
+        if (st.trashSelected.isEmpty() || st.trashBusy) return
+        if (!core.network.isOnline()) {
+            _ui.update { it.copy(trashError = "Restoring from Trash needs a connection.") }
+            return
+        }
+        if (!canDelete) {
+            _ui.update { it.copy(trashError = "Admin permission is required to restore a deleted entry.") }
+            return
+        }
+        val ids = st.trashSelected.sorted()
+        _ui.update { it.copy(trashBusy = true, trashError = null) }
+        viewModelScope.launch {
+            var restored = 0
+            var lastErr: Exception? = null
+            for (tid in ids) {
+                try {
+                    core.api.execute("POST", "api/expirations/trash/restore", restoreTrashBody(tid))
+                    restored += 1
+                } catch (e: Exception) {
+                    lastErr = e
+                    if (e !is NetworkException) break
+                }
+            }
+            if (restored > 0) {
+                _ui.update {
+                    it.copy(
+                        trashBusy = false,
+                        trashOpen = false,
+                        trashSelected = emptySet(),
+                        message = "Restored $restored deleted entr" + (if (restored == 1) "y" else "ies") + " from Trash."
+                    )
+                }
+                loadData(showLoading = false)
+            } else {
+                val err = lastErr
+                val msg = when (err) {
+                    is NetworkException -> "Restoring from Trash needs a connection."
+                    is ApiException -> err.message
+                    else -> err?.message ?: "Could not restore that deleted entry."
+                }
+                _ui.update { it.copy(trashBusy = false, trashError = msg) }
+                if (err is ApiException && err.status == 404) loadTrashEntries()
             }
         }
     }

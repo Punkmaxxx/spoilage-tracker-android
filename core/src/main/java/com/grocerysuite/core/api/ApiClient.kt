@@ -151,6 +151,11 @@ class ApiClient(
         return Fetched(parseEntries(raw), raw)
     }
 
+    suspend fun getTrash(): Fetched<List<EntryLot>> {
+        val raw = execute("GET", "api/expirations/trash")
+        return Fetched(parseEntries(raw), raw)
+    }
+
     suspend fun getReferenceProduct(upc: String): Fetched<ReferenceProduct> {
         val raw = execute("GET", "api/products/${enc(upc)}")
         return Fetched(parseReferenceProduct(raw), raw)

@@ -1,8 +1,12 @@
 package com.grocerysuite.spoilage
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -38,15 +42,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Divider
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -100,8 +109,10 @@ import com.grocerysuite.core.model.SessionInfo
 import com.grocerysuite.core.model.buildReportText
 import com.grocerysuite.core.model.dayBuckets
 import com.grocerysuite.core.model.groupEntries
+import com.grocerysuite.core.model.isShortDatedDate
 import com.grocerysuite.core.model.parseExpiryState
 import com.grocerysuite.core.model.redFlagItems
+import com.grocerysuite.core.model.shortDateDescription
 import com.grocerysuite.core.scanner.HidCapture
 import com.grocerysuite.core.ui.AuthActions
 import com.grocerysuite.core.ui.BannerTone
@@ -119,6 +130,7 @@ import com.grocerysuite.core.ui.SettingsDialog
 import com.grocerysuite.core.ui.ThinDivider
 import com.grocerysuite.core.ui.ToneBanner
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
 import java.time.format.DateTimeParseException
@@ -144,8 +156,12 @@ fun SpoilageApp(session: SessionInfo, actions: AuthActions) {
     var auditGroup by remember { mutableStateOf<GroupedEntry?>(null) }
     var showReport by remember { mutableStateOf(false) }
     var reportText by remember { mutableStateOf("") }
+    var showActivity by remember { mutableStateOf(false) }
+    var showRecipients by remember { mutableStateOf(false) }
+    var topMenuOpen by remember { mutableStateOf(false) }
+    var exportPending by remember { mutableStateOf<Pair<String, String>?>(null) }
 
-    LaunchedEffect(session.user?.username, session.aisles) {
+    LaunchedEffect(session) {
         vm.bind(session)
     }
 
@@ -184,11 +200,43 @@ fun SpoilageApp(session: SessionInfo, actions: AuthActions) {
         ExpiryAlerts.setEnabled(context, false)
     }
 
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val pending = exportPending
+        exportPending = null
+        val uri = result.data?.data
+        if (result.resultCode == android.app.Activity.RESULT_OK && uri != null && pending != null) {
+            try {
+                context.contentResolver.openOutputStream(uri)?.use { out -> out.write(pending.second.toByteArray(Charsets.UTF_8)) }
+                Toast.makeText(context, "Exported ${pending.first}", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(context, "Export failed: ${e.message ?: "unknown error"}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+    val startExport: (List<EntryLot>, String, Boolean) -> Unit = { lots, fmt, selected ->
+        val built = buildSpoilageExport(lots, ui.meta.today, fmt, selected)
+        if (built == null) {
+            Toast.makeText(
+                context,
+                if (selected) "Nothing to export — no entries selected." else "Nothing to export — no expiration entries match.",
+                Toast.LENGTH_SHORT
+            ).show()
+        } else {
+            exportPending = built
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType(if (fmt == "json") "application/json" else "text/csv")
+                .putExtra(Intent.EXTRA_TITLE, built.first)
+            exportLauncher.launch(intent)
+        }
+    }
+
     val permissions = session.permissions
     val canWrite = permissions.canWriteSpoilage
     val canDelete = permissions.canDeleteSpoilage
     val canAudit = permissions.canAuditStock
     val anyDialogOpen = showSettings || ui.conflict != null || ui.historyOpen || ui.scanProduct != null ||
+        ui.unknownUpc != null || ui.trashOpen || showActivity || showRecipients ||
         editingLot != null || throwingLot != null || deletingLot != null || auditGroup != null ||
         showReport || showGroupDialog
     val scannerActive = !showCamera && !anyDialogOpen && !FieldFocus.focused
@@ -216,6 +264,7 @@ fun SpoilageApp(session: SessionInfo, actions: AuthActions) {
     }
 
     val groups = ui.groups
+    val thrownCount = remember(groups, ui.search) { countThrownAwayGroups(groups, ui.search) }
     val filtered = remember(groups, ui.search, ui.filter) {
         filterGroups(groups, ui.search, ui.filter)
     }
@@ -235,11 +284,55 @@ fun SpoilageApp(session: SessionInfo, actions: AuthActions) {
                 subtitle = subtitle,
                 actions = {
                     IconButton(onClick = {
-                        reportText = buildReportText(ui.groups, ui.meta, ui.redFlags)
+                        reportText = buildReportText(ui.groups, ui.meta, ui.redFlags, ui.shortDateFlags)
                         showReport = true
                     }) { Icon(Icons.Default.List, contentDescription = "7-day report") }
+                    IconButton(onClick = { vm.openTrash() }) {
+                        Icon(Icons.Default.Delete, contentDescription = "Trash can")
+                    }
                     IconButton(onClick = { vm.openHistory() }) {
                         Icon(Icons.Default.History, contentDescription = "Undo history")
+                    }
+                    IconButton(onClick = { topMenuOpen = true }) {
+                        Icon(Icons.Default.MoreVert, contentDescription = "More actions")
+                    }
+                    DropdownMenu(expanded = topMenuOpen, onDismissRequest = { topMenuOpen = false }) {
+                        DropdownMenuItem(text = { Text("Activity log") }, onClick = { topMenuOpen = false; showActivity = true; vm.loadActivity() })
+                        Divider()
+                        DropdownMenuItem(text = { Text("Export CSV…") }, onClick = {
+                            topMenuOpen = false
+                            startExport(filtered.flatMap { it.lots }, "csv", false)
+                        })
+                        DropdownMenuItem(text = { Text("Export JSON…") }, onClick = {
+                            topMenuOpen = false
+                            startExport(filtered.flatMap { it.lots }, "json", false)
+                        })
+                        val selectedLots = selectedGroup?.lots.orEmpty()
+                        DropdownMenuItem(text = { Text("Export selected as CSV…") }, enabled = selectedLots.isNotEmpty(), onClick = {
+                            topMenuOpen = false
+                            startExport(selectedLots, "csv", true)
+                        })
+                        DropdownMenuItem(text = { Text("Export selected as JSON…") }, enabled = selectedLots.isNotEmpty(), onClick = {
+                            topMenuOpen = false
+                            startExport(selectedLots, "json", true)
+                        })
+                        if (permissions.canSendReportEmail) {
+                            Divider()
+                            DropdownMenuItem(text = { Text("Send email") }, onClick = {
+                                topMenuOpen = false
+                                scope.launch {
+                                    try {
+                                        val res = vm.apiCall("POST", "api/report/send-email", JSONObject().put("days", ui.meta.reportDays))
+                                        vm.showMessage("Report email sent to ${res.optInt("sent_to", 0)} recipient(s) — ${res.optString("subject")}")
+                                    } catch (e: Exception) {
+                                        vm.showMessage("Send email failed: ${e.message ?: "unknown error"}")
+                                    }
+                                }
+                            })
+                        }
+                        if (permissions.canManageRecipients) {
+                            DropdownMenuItem(text = { Text("Email recipients…") }, onClick = { topMenuOpen = false; showRecipients = true })
+                        }
                     }
                     IconButton(onClick = { vm.refresh() }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh")
@@ -310,7 +403,7 @@ fun SpoilageApp(session: SessionInfo, actions: AuthActions) {
                         SpoilageDashboard(
                             ui = ui,
                             onViewReport = {
-                                reportText = buildReportText(ui.groups, ui.meta, ui.redFlags)
+                                reportText = buildReportText(ui.groups, ui.meta, ui.redFlags, ui.shortDateFlags)
                                 showReport = true
                             }
                         )
@@ -349,7 +442,12 @@ fun SpoilageApp(session: SessionInfo, actions: AuthActions) {
                                 FilterChip(
                                     selected = ui.filter == filter,
                                     onClick = { vm.setFilter(filter) },
-                                    label = { Text(filter.label, fontSize = 12.sp) }
+                                    label = {
+                                        Text(
+                                            if (filter == EntryFilter.THROWN) "Thrown away ($thrownCount)" else filter.label,
+                                            fontSize = 12.sp
+                                        )
+                                    }
                                 )
                             }
                             Text(
@@ -474,6 +572,75 @@ fun SpoilageApp(session: SessionInfo, actions: AuthActions) {
         )
     }
 
+    ui.unknownUpc?.let { code ->
+        val canCreate = permissions.canCreateProducts
+        AlertDialog(
+            onDismissRequest = { vm.clearUnknownProduct() },
+            title = { Text("Product not in the database") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "This product isn't in the database, please add this item with the Barcode Inventory App. Make sure you're in the right aisle/database when adding new items.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    if (code.isNotBlank()) {
+                        Text("UPC/EAN  $code", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                    }
+                    if (!canCreate) {
+                        Text(
+                            "Your account does not have permission to create new products — ask an admin.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = canCreate,
+                    onClick = {
+                        openInventoryForUpc(context, core.baseUrl(), code)
+                        vm.clearUnknownProduct()
+                    }
+                ) { Text("Open Barcode Inventory") }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.clearUnknownProduct() }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (ui.trashOpen) {
+        TrashDialog(
+            entries = ui.trashEntries,
+            loading = ui.trashLoading,
+            busy = ui.trashBusy,
+            error = ui.trashError,
+            selected = ui.trashSelected,
+            onToggle = { vm.toggleTrashSelected(it) },
+            onRestore = { vm.restoreTrash() },
+            onClose = { vm.closeTrash() }
+        )
+    }
+
+    if (showActivity) {
+        ActivityLogDialog(
+            entries = ui.activityEntries,
+            loading = ui.activityLoading,
+            error = ui.activityError,
+            onRefresh = { vm.loadActivity() },
+            onDismiss = { showActivity = false }
+        )
+    }
+
+    if (showRecipients) {
+        ReportRecipientsDialog(
+            vm = vm,
+            onDismiss = { showRecipients = false },
+            onNotice = { msg -> vm.showMessage(msg) }
+        )
+    }
+
     // --- scanned product flows -------------------------------------------------
 
     ui.scanProduct?.let { product ->
@@ -492,8 +659,8 @@ fun SpoilageApp(session: SessionInfo, actions: AuthActions) {
                 product = product,
                 today = ui.meta.today,
                 onDismiss = { vm.clearScanProduct() },
-                onSubmit = { date, qty, location, note, onDone ->
-                    vm.createEntry(product.upc, date, qty, location, null, note, onDone)
+                onSubmit = { date, shelf, backstock, note, onDone ->
+                    vm.createEntry(product, date, shelf, backstock, note, onDone)
                 }
             )
         }
@@ -603,20 +770,32 @@ fun SpoilageApp(session: SessionInfo, actions: AuthActions) {
     }
 }
 
+private fun groupMatchesSearch(g: GroupedEntry, q: String): Boolean {
+    if (q.isBlank()) return true
+    return listOf(
+        g.upc, g.title, g.brand, g.category, g.size, g.sourceDb, g.note, g.expirationDate
+    ).any { it.lowercase().contains(q) }
+}
+
+private fun countThrownAwayGroups(groups: List<GroupedEntry>, search: String): Int {
+    val q = search.trim().lowercase()
+    return groups.count { it.fullyThrownAway && groupMatchesSearch(it, q) }
+}
+
 private fun filterGroups(groups: List<GroupedEntry>, search: String, filter: EntryFilter): List<GroupedEntry> {
     val q = search.trim().lowercase()
     return groups.filter { g ->
-        val matchesSearch = q.isBlank() || listOf(
-            g.upc, g.title, g.brand, g.category, g.size, g.sourceDb, g.note, g.expirationDate
-        ).any { it.lowercase().contains(q) }
-        val matchesFilter = when (filter) {
-            EntryFilter.ALL -> true
-            EntryFilter.EXPIRING -> g.daysUntil in 0..3 && g.remaining > 0
+        if (!groupMatchesSearch(g, q)) return@filter false
+        // Fully thrown-away groups stay hidden behind the Thrown away filter.
+        if (filter == EntryFilter.THROWN) return@filter g.fullyThrownAway
+        if (g.fullyThrownAway) return@filter false
+        when (filter) {
+            EntryFilter.ALL, EntryFilter.THROWN -> true
+            EntryFilter.EXPIRING -> g.daysUntil <= 2 && g.remaining > 0
             EntryFilter.EXPIRED -> g.daysUntil < 0 && g.remaining > 0
-            EntryFilter.SHELF -> g.shelfRemaining > 0
-            EntryFilter.BACKSTOCK -> g.backRemaining > 0
+            EntryFilter.SHELF -> g.shelfRemaining > 0 && g.backRemaining == 0
+            EntryFilter.BACKSTOCK -> g.backRemaining > 0 && g.shelfRemaining == 0
         }
-        matchesSearch && matchesFilter
     }
 }
 
@@ -782,6 +961,43 @@ private fun SpoilageDashboard(ui: SpoilageUiState, onViewReport: () -> Unit) {
         }
         Surface(
             shape = RoundedCornerShape(12.dp),
+            color = if (ui.shortDateFlags.isNotEmpty()) Color(0xFFFEE2E2) else MaterialTheme.colorScheme.surface,
+            tonalElevation = 1.dp,
+            modifier = Modifier.width(320.dp).height(150.dp)
+        ) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    "Short-dated deliveries",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (ui.shortDateFlags.isNotEmpty()) Color(0xFF991B1B) else MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    "${ui.shortDateFlags.size} item(s) · ${ui.shortDateFlags.sumOf { it.units }} units",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = if (ui.shortDateFlags.isNotEmpty()) Color(0xFF991B1B) else MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    "Contact vendor for credit · short-dated at check-in",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF9A3412)
+                )
+                ui.shortDateFlags.take(1).forEach { f ->
+                    Text(
+                        "• ${f.title.ifBlank { f.upc }} — ${f.units} units",
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                TextButton(onClick = onViewReport, contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)) {
+                    Text("View report", fontSize = 12.sp)
+                }
+            }
+        }
+        Surface(
+            shape = RoundedCornerShape(12.dp),
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 1.dp,
             modifier = Modifier.width(300.dp).height(150.dp)
@@ -870,6 +1086,9 @@ private fun SpoilageRow(group: GroupedEntry, selected: Boolean, onClick: () -> U
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     ExpiryPill(group.expiry)
+                    if (group.lots.any { it.shortDated }) {
+                        Pill("Short-dated", Color(0xFFFEE2E2), Color(0xFF991B1B))
+                    }
                     Text(
                         "Expires ${group.expirationDate}",
                         style = MaterialTheme.typography.labelSmall,
@@ -938,11 +1157,12 @@ private fun SpoilageDetailPane(
             Pill("Expires ${group.expirationDate}", Color(0xFFE2E8F0), Color(0xFF334155))
             Pill("Remaining ${group.remaining}", Color(0xFFDCFCE7), Color(0xFF166534))
             if (group.thrownAway > 0) Pill("Thrown ${group.thrownAway}", Color(0xFFFEE2E2), Color(0xFF991B1B))
+            if (group.lots.any { it.shortDated }) Pill("Short-dated", Color(0xFFFEE2E2), Color(0xFF991B1B))
         }
         if (!canWrite) {
             ToneBanner("Your permission level cannot edit spoilage entries or notes.", tone = BannerTone.INFO)
         }
-        if (permissions.canAuditStock) {
+        if (permissions.canAuditStock && permissions.canResetStock) {
             OutlinedButton(onClick = onAudit, modifier = Modifier.fillMaxWidth()) {
                 Text("Audit stock (admin) — replace date lots")
             }
@@ -1041,22 +1261,80 @@ private fun DetailRow(label: String, value: String) {
 }
 
 @Composable
+private fun ShortDateWarningDialog(
+    onCancel: () -> Unit,
+    onContinue: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text("SHORT-DATED DELIVERY WARNING") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "YOU MAY HAVE BEEN SHORT-DATED BY THE VENDOR. PLEASE CONTACT YOUR MANAGER AND APPROPRIATE VENDOR, TO REPORT THIS INCIDENT AND RECIEVE CREDIT.",
+                    color = Color(0xFF991B1B),
+                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    "YOU CAN STILL CHECK IN THIS INVENTORY. AN URGENT TASK WILL BE CREATED FOR ADMIN USERS TO CONTACT THE VENDOR FOR CREDIT.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onContinue,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB91C1C))
+            ) { Text("Continue check-in") }
+        },
+        dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } }
+    )
+}
+
+@Composable
 private fun DeliveryEntryDialog(
     product: ReferenceProduct,
     today: String,
     onDismiss: () -> Unit,
-    onSubmit: (String, Int, String, String?, (Boolean, String?) -> Unit) -> Unit
+    onSubmit: (String, Int, Int, String?, (Boolean, String?) -> Unit) -> Unit
 ) {
     var date by remember(product.upc, today) { mutableStateOf(today) }
-    var quantity by remember { mutableStateOf("") }
-    var location by remember { mutableStateOf("backstock") }
+    var shelfText by remember { mutableStateOf("") }
+    var backText by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     var submitting by remember { mutableStateOf(false) }
+    var pending by remember { mutableStateOf<Triple<String, Int, Int>?>(null) }
+    var showShortWarning by remember { mutableStateOf(false) }
     val baseDate = try { LocalDate.parse(today) } catch (_: Exception) { LocalDate.now() }
 
+    fun parseQty(raw: String, label: String): Int? {
+        val t = raw.trim()
+        if (t.isEmpty()) return 0
+        if (!Regex("^\\d+$").matches(t)) {
+            error = "$label must be a whole number (0 or more)."
+            return null
+        }
+        val n = t.toIntOrNull()
+        if (n == null || n > 10_000_000) {
+            error = "$label is too large."
+            return null
+        }
+        return n
+    }
+
+    fun performSave(exp: String, shelf: Int, back: Int) {
+        if (submitting) return
+        submitting = true
+        onSubmit(exp, shelf, back, note.trim().ifEmpty { null }) { ok, msg ->
+            submitting = false
+            if (!ok) error = msg ?: "Could not log the delivery."
+        }
+    }
+
     AlertDialog(
-        onDismissRequest = { if (!submitting) onDismiss() },
+        onDismissRequest = { if (!submitting && !showShortWarning) onDismiss() },
         title = { Text("Log expiration (delivery)") },
         text = {
             Column(
@@ -1082,26 +1360,23 @@ private fun DeliveryEntryDialog(
                     OutlinedButton(onClick = { date = baseDate.plusWeeks(1).toString() }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp), modifier = Modifier.height(32.dp)) { Text("+1 week", fontSize = 11.sp) }
                     OutlinedButton(onClick = { date = baseDate.plusMonths(1).toString() }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp), modifier = Modifier.height(32.dp)) { Text("+1 month", fontSize = 11.sp) }
                 }
-                GroceryTextField(
-                    value = quantity,
-                    onValueChange = { value -> quantity = value.filter { it.isDigit() }.take(9) },
-                    label = "Units received",
-                    modifier = Modifier.fillMaxWidth(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Next)
-                )
-                Text("Location", style = MaterialTheme.typography.labelMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (location == "shelf") {
-                        Button(onClick = { location = "shelf" }, modifier = Modifier.weight(1f)) { Text("Shelf") }
-                    } else {
-                        OutlinedButton(onClick = { location = "shelf" }, modifier = Modifier.weight(1f)) { Text("Shelf") }
-                    }
-                    if (location == "backstock") {
-                        Button(onClick = { location = "backstock" }, modifier = Modifier.weight(1f)) { Text("Backstock") }
-                    } else {
-                        OutlinedButton(onClick = { location = "backstock" }, modifier = Modifier.weight(1f)) { Text("Backstock") }
-                    }
+                    GroceryTextField(
+                        value = shelfText,
+                        onValueChange = { value -> shelfText = value.filter { it.isDigit() }.take(9) },
+                        label = "Shelf stock",
+                        modifier = Modifier.weight(1f),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Next)
+                    )
+                    GroceryTextField(
+                        value = backText,
+                        onValueChange = { value -> backText = value.filter { it.isDigit() }.take(9) },
+                        label = "Backstock",
+                        modifier = Modifier.weight(1f),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Next)
+                    )
                 }
+                Text("Enter shelf and backstock units received together (blank = 0; at least one must be more than 0).", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 GroceryTextField(
                     value = note,
                     onValueChange = { note = it.take(1000) },
@@ -1124,23 +1399,35 @@ private fun DeliveryEntryDialog(
                         error = "Enter the expiration date as YYYY-MM-DD."
                         return@Button
                     }
-                    val qty = quantity.trim().toIntOrNull()
-                    if (qty == null || qty < 1) {
-                        error = "Units received must be a whole number (1 or more)."
+                    val s = parseQty(shelfText, "Shelf stock") ?: return@Button
+                    val b = parseQty(backText, "Backstock") ?: return@Button
+                    if (s + b <= 0) {
+                        error = "Enter shelf stock or backstock units (at least one must be more than 0)."
                         return@Button
                     }
-                    submitting = true
-                    onSubmit(exp, qty, location, note.trim().ifEmpty { null }) { ok, msg ->
-                        submitting = false
-                        if (!ok) error = msg ?: "Could not log the delivery."
+                    if (isShortDatedDate(exp, today)) {
+                        pending = Triple(exp, s, b)
+                        showShortWarning = true
+                    } else {
+                        performSave(exp, s, b)
                     }
                 }
             ) { Text(if (submitting) "Saving…" else "Save check-in") }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !submitting) { Text("Cancel") }
+            TextButton(onClick = onDismiss, enabled = !submitting && !showShortWarning) { Text("Cancel") }
         }
     )
+
+    if (showShortWarning) {
+        ShortDateWarningDialog(
+            onCancel = { showShortWarning = false },
+            onContinue = {
+                showShortWarning = false
+                pending?.let { (exp, s, b) -> performSave(exp, s, b) }
+            }
+        )
+    }
 }
 
 @Composable
@@ -1638,6 +1925,322 @@ private fun SpoilageHistoryDialog(
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
     )
+}
+
+@Composable
+private fun ActivityLogDialog(
+    entries: List<ActivityItem>,
+    loading: Boolean,
+    error: String?,
+    onRefresh: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Activity log") },
+        text = {
+            Column(
+                modifier = Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (loading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                if (error != null) ToneBanner(error, tone = BannerTone.ERROR)
+                if (!loading && error == null && entries.isEmpty()) {
+                    Text("No activity recorded yet.", style = MaterialTheme.typography.bodySmall)
+                }
+                entries.forEach { e ->
+                    Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)) {
+                        Column(Modifier.fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "${e.at.take(16)} · ${e.actor.ifBlank { "unknown" }} (${e.actorRole}) · ${e.action}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                listOf(e.dbSlug, e.target, e.device, e.detail).filter { it.isNotBlank() }.joinToString(" · "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+        dismissButton = { TextButton(onClick = onRefresh, enabled = !loading) { Text("↻ Refresh") } }
+    )
+}
+
+@Composable
+private fun ReportRecipientsDialog(
+    vm: SpoilageViewModel,
+    onDismiss: () -> Unit,
+    onNotice: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var loading by remember { mutableStateOf(true) }
+    var emails by remember { mutableStateOf("") }
+    var sendTime by remember { mutableStateOf("07:00") }
+    var frequency by remember { mutableStateOf("daily") }
+    var sourceText by remember { mutableStateOf("") }
+    var scheduleText by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    var saving by remember { mutableStateOf(false) }
+
+    fun scheduleLabel(sch: JSONObject?): String {
+        val time = sch?.optString("send_time", "07:00")?.take(5)?.ifBlank { "07:00" } ?: "07:00"
+        val freq = when (sch?.optString("frequency")) {
+            "twice_daily" -> "2x a day"
+            "daily" -> "1x a day"
+            "every_3_days" -> "1x 3 days"
+            "weekly" -> "1x week"
+            else -> sch?.optString("frequency")?.ifBlank { "1x a day" } ?: "1x a day"
+        }
+        val tz = sch?.optString("timezone")?.ifBlank { "store time" } ?: "store time"
+        var text = "$freq at $time ($tz)"
+        val last = sch?.optString("last_sent_date")?.takeUnless { it.isNullOrBlank() }
+            ?: sch?.optString("last_sent_at")?.take(10)?.takeUnless { it.isNullOrBlank() }
+        text += if (!last.isNullOrBlank()) " · last sent $last" else " · not sent yet"
+        return text
+    }
+
+    fun stringArray(o: JSONObject?, key: String): List<String> {
+        val arr = o?.optJSONArray(key) ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            if (arr.isNull(i)) null else arr.optString(i, "").takeIf { it.isNotBlank() }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        try {
+            val data = vm.apiCall("GET", "api/report/recipients")
+            val stored = stringArray(data, "recipients")
+            val fallback = stringArray(data, "fallback")
+            val effective = stringArray(data, "effective").ifEmpty { fallback }
+            emails = (if (stored.isNotEmpty()) stored else effective).joinToString("\n")
+            val sch = data.optJSONObject("schedule")
+            sendTime = sch?.optString("send_time", "07:00")?.take(5)?.ifBlank { "07:00" } ?: "07:00"
+            frequency = sch?.optString("frequency")?.ifBlank { "daily" } ?: "daily"
+            sourceText = if (data.optString("source") == "list" || stored.isNotEmpty()) {
+                "Using the saved admin list below. Saving replaces the list; leave empty to fall back to the configured default."
+            } else {
+                "No saved admin list yet — showing configured fallback (${fallback.joinToString(", ")}). Saving these addresses creates the admin list."
+            }
+            scheduleText = "Schedule: " + scheduleLabel(sch)
+        } catch (e: Exception) {
+            error = e.message ?: "Could not load recipients."
+        } finally {
+            loading = false
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text("Email recipients") },
+        text = {
+            Column(
+                modifier = Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (loading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                Text(sourceText, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                GroceryTextField(
+                    value = emails,
+                    onValueChange = { emails = it },
+                    label = "Recipient emails (one per line or comma separated)",
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !saving && !loading,
+                    singleLine = false,
+                    maxLines = 5
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GroceryTextField(
+                        value = sendTime,
+                        onValueChange = { sendTime = it.take(5) },
+                        label = "Send time (HH:MM)",
+                        modifier = Modifier.width(150.dp),
+                        enabled = !saving && !loading
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Frequency", style = MaterialTheme.typography.labelSmall)
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            listOf("twice_daily" to "2x a day", "daily" to "1x a day", "every_3_days" to "1x 3 days", "weekly" to "1x week").forEach { (key, label) ->
+                                FilterChip(
+                                    selected = frequency == key,
+                                    onClick = { frequency = key },
+                                    label = { Text(label, fontSize = 10.sp) },
+                                    enabled = !saving && !loading
+                                )
+                            }
+                        }
+                    }
+                }
+                Text(scheduleText, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            Button(enabled = !saving && !loading, onClick = {
+                error = ""
+                val m = Regex("^(\\d{1,2}):(\\d{2})$").matchEntire(sendTime.trim())
+                if (m == null) {
+                    error = "Choose a send time (HH:MM)."
+                    return@Button
+                }
+                val hh = m.groupValues[1].toInt()
+                val mm = m.groupValues[2].toInt()
+                if (hh > 23 || mm > 59) {
+                    error = "Choose a send time (HH:MM)."
+                    return@Button
+                }
+                val tokens = emails.split(Regex("[,;\\n]+")).map { it.trim() }.filter { it.isNotEmpty() }
+                val arr = JSONArray()
+                tokens.forEach { arr.put(it) }
+                val body = JSONObject()
+                    .put("emails", arr)
+                    .put("send_time", "${hh.toString().padStart(2, '0')}:${mm.toString().padStart(2, '0')}")
+                    .put("frequency", frequency)
+                saving = true
+                scope.launch {
+                    try {
+                        val res = vm.apiCall("POST", "api/report/recipients", body)
+                        val saved = stringArray(res, "recipients")
+                        val msg = "Report recipients saved: ${saved.size} address(es)" +
+                            (if (saved.isNotEmpty()) " — ${saved.joinToString(", ")}" else " (using configured fallback)") +
+                            " · " + scheduleLabel(res.optJSONObject("schedule"))
+                        onNotice(msg)
+                        onDismiss()
+                    } catch (e: Exception) {
+                        error = e.message ?: "Could not save recipients."
+                        saving = false
+                    }
+                }
+            }) { Text(if (saving) "Saving…" else "Save recipients") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !saving) { Text("Cancel") } }
+    )
+}
+
+private fun openInventoryForUpc(context: Context, baseUrl: String, upc: String) {
+    val code = upc.trim()
+    if (code.isEmpty()) return
+    val pkg = "com.grocerysuite.inventory"
+    try {
+        // Package must be declared in <queries> for Android 11+ visibility.
+        context.packageManager.getPackageInfo(pkg, 0)
+        val intent = Intent()
+            .setClassName(pkg, "com.grocerysuite.inventory.MainActivity")
+            .putExtra("add_upc", code)
+        context.startActivity(intent)
+        return
+    } catch (_: Exception) {
+        // Fall back to the web inventory quick-add deep link when the app is absent.
+    }
+    try {
+        val url = baseUrl.trim().trimEnd('/') + "/inventory/?add=" + Uri.encode(code)
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    } catch (_: Exception) {
+        // Nothing else to do; the dialog already told the user where to add it.
+    }
+}
+
+@Composable
+private fun TrashDialog(
+    entries: List<EntryLot>,
+    loading: Boolean,
+    busy: Boolean,
+    error: String?,
+    selected: Set<Long>,
+    onToggle: (Long) -> Unit,
+    onRestore: () -> Unit,
+    onClose: () -> Unit
+) {
+    val count = selected.size
+    Dialog(
+        onDismissRequest = { if (!busy) onClose() },
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(0.94f).heightIn(max = 680.dp),
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 4.dp
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Trash can", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    TextButton(onClick = onClose, enabled = !busy) { Text("Close") }
+                }
+                Text(
+                    "Deleted entries stay here for 14 days, then are automatically deleted permanently. Select an entry to restore it to the inventory.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (loading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                if (error != null) ToneBanner(error, tone = BannerTone.ERROR)
+                if (!loading && error == null && entries.isEmpty()) {
+                    Text(
+                        "Trash is empty. Deleted entries stay here for 14 days before they are permanently removed.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                LazyColumn(
+                    modifier = Modifier.weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(entries, key = { it.id }) { entry ->
+                        val checked = entry.id in selected
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (checked) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                            modifier = Modifier.fillMaxWidth().clickable(enabled = !busy) { onToggle(entry.id) }
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Checkbox(checked = checked, onCheckedChange = { onToggle(entry.id) }, enabled = !busy)
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(entry.title.ifBlank { entry.upc }, fontWeight = FontWeight.Medium, style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        "UPC ${entry.upc} · expires ${entry.expirationDate} · ${entry.location} · qty ${entry.quantity} · ${entry.entryMode}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        "Deleted ${entry.deletedAt.take(16)} · ${entry.daysLeft} day(s) left",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TextButton(onClick = onClose, enabled = !busy) { Text("Close") }
+                    Spacer(Modifier.weight(1f))
+                    Button(enabled = count > 0 && !busy && !loading, onClick = onRestore) {
+                        Text(
+                            when {
+                                busy -> "Restoring…"
+                                count > 1 -> "Restore selected entries ($count)"
+                                else -> "Restore selected entry"
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 private fun propertyLabel(value: String): String = value

@@ -125,6 +125,28 @@ fun createEntryBody(
     return body
 }
 
+/** Atomic split delivery check-in: shelf + backstock entered together (at least one > 0). */
+fun deliverySplitBody(
+    upc: String,
+    expirationDate: String,
+    shelf: Int,
+    backstock: Int,
+    note: String? = null,
+    opId: String = newOpId()
+): JSONObject {
+    val body = JSONObject()
+        .put("upc", upc)
+        .put("expiration_date", expirationDate)
+        .put("shelf", shelf)
+        .put("backstock", backstock)
+        .put("op_id", opId)
+    if (!note.isNullOrEmpty()) body.put("note", note)
+    return body
+}
+
+fun restoreTrashBody(id: Long, opId: String = newOpId()): JSONObject =
+    JSONObject().put("id", id).put("op_id", opId)
+
 fun inventoryCheckBody(
     upc: String,
     location: String,

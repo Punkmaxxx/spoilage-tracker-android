@@ -85,17 +85,23 @@ data class Permissions(
     val role: String = "readonly",
     val canRead: Boolean = true,
     val canExport: Boolean = true,
+    val canCreateProducts: Boolean = false,
     val canWriteInventory: Boolean = false,
+    val canAmendInventory: Boolean = false,
+    val canRemoveStock: Boolean = false,
+    val canResetStock: Boolean = false,
+    val canImportData: Boolean = false,
     val canEditProductMetadata: Boolean = false,
     val canDeleteInventory: Boolean = false,
     val canRelookup: Boolean = false,
     val canManageDatabases: Boolean = false,
     val canAddCategory: Boolean = false,
     val canManageTasks: Boolean = false,
+    val canManagePriceBatches: Boolean = false,
+    val canManageCategoryChanges: Boolean = false,
     val canManageUsers: Boolean = false,
     val canManageAisles: Boolean = false,
     val canSyncWrite: Boolean = false,
-    val canAmendInventory: Boolean = false,
     val canAuditCatalog: Boolean = true,
     val canAuditInventory: Boolean = false,
     val canWriteSpoilage: Boolean = false,
@@ -123,17 +129,23 @@ fun parsePermissions(o: JSONObject?, role: String): Permissions {
     if (o == null) {
         return Permissions(
             role = role,
+            canCreateProducts = writes,
             canWriteInventory = writes,
+            canAmendInventory = writes,
+            canRemoveStock = writes,
+            canResetStock = writes,
+            canImportData = writes,
             canEditProductMetadata = manager,
             canDeleteInventory = manager,
             canRelookup = manager,
             canManageDatabases = admin,
             canAddCategory = admin,
             canManageTasks = manager,
+            canManagePriceBatches = manager,
+            canManageCategoryChanges = manager,
             canManageUsers = admin,
             canManageAisles = admin,
             canSyncWrite = admin,
-            canAmendInventory = writes,
             canAuditCatalog = true,
             canAuditInventory = writes,
             canWriteSpoilage = writes,
@@ -147,17 +159,23 @@ fun parsePermissions(o: JSONObject?, role: String): Permissions {
         role = role,
         canRead = o.bool("canRead", true),
         canExport = o.bool("canExport", true),
+        canCreateProducts = o.bool("canCreateProducts", writes),
         canWriteInventory = o.bool("canWriteInventory", writes),
+        canAmendInventory = o.bool("canAmendInventory", writes),
+        canRemoveStock = o.bool("canRemoveStock", writes),
+        canResetStock = o.bool("canResetStock", writes),
+        canImportData = o.bool("canImportData", writes),
         canEditProductMetadata = o.bool("canEditProductMetadata", manager),
         canDeleteInventory = o.bool("canDeleteInventory", manager),
         canRelookup = o.bool("canRelookup", manager),
         canManageDatabases = o.bool("canManageDatabases", admin),
         canAddCategory = o.bool("canAddCategory", admin),
         canManageTasks = o.bool("canManageTasks", manager),
+        canManagePriceBatches = o.bool("canManagePriceBatches", manager),
+        canManageCategoryChanges = o.bool("canManageCategoryChanges", manager),
         canManageUsers = o.bool("canManageUsers", admin),
         canManageAisles = o.bool("canManageAisles", admin),
         canSyncWrite = o.bool("canSyncWrite", admin),
-        canAmendInventory = o.bool("canAmendInventory", writes),
         canAuditCatalog = o.bool("canAuditCatalog", true),
         canAuditInventory = o.bool("canAuditInventory", writes),
         canWriteSpoilage = o.bool("canWriteSpoilage", writes),
@@ -496,13 +514,19 @@ data class EntryLot(
     val category: String = "",
     val size: String = "",
     val source: String = "",
-    val remainingQuantity: Int = max(0, quantity - thrownAway)
+    val remainingQuantity: Int = max(0, quantity - thrownAway),
+    val shortDated: Boolean = false,
+    val deletedAt: String = "",
+    val daysLeft: Int = 0
 )
 
 data class EntryResult(
     val entry: EntryLot?,
     val inventory: JSONObject? = null,
-    val notices: List<String> = emptyList()
+    val notices: List<String> = emptyList(),
+    val entries: List<EntryLot> = emptyList(),
+    val shortDated: Boolean = false,
+    val task: JSONObject? = null
 )
 
 data class CheckResult(
@@ -557,6 +581,27 @@ data class GroupedEntry(
     val expiry: ExpiryState
 ) {
     val displayTitle: String get() = title.ifBlank { upc }
+    val fullyThrownAway: Boolean
+        get() = remaining <= 0 && (thrownAway > 0 || lots.any { it.entryMode.lowercase() == "spoilage" })
+}
+
+data class ShortDateItem(
+    val upc: String,
+    val title: String,
+    val brand: String = "",
+    val sourceDb: String = "",
+    val units: Int,
+    val dates: List<String> = emptyList(),
+    val days: List<Int> = emptyList()
+)
+
+data class StockSplit(val shelf: Int, val back: Int)
+
+/** Signed stock split rule: negative totals carry in shelf with back=0; non-negative keeps the old back split. */
+fun stockSplitForTotal(total: Int, oldBack: Int): StockSplit {
+    if (total < 0) return StockSplit(shelf = total, back = 0)
+    val back = maxOf(0, minOf(oldBack, total))
+    return StockSplit(shelf = total - back, back = back)
 }
 
 data class RedFlagItem(
@@ -579,7 +624,7 @@ data class DayBucket(
 fun parseMeta(raw: JSONObject): MetaInfo {
     val labels = raw.optJSONArray("labels")?.objects()?.map {
         it.str("label", it.str("source")) to it.int("count")
-    } ?: emptyList()
+    }?.sortedWith(compareBy({ it.first.lowercase() }, { it.first })) ?: emptyList()
     val redFlagDays = raw.optJSONArray("red_flag_days")?.let { arr ->
         (0 until arr.length()).mapNotNull { arr.optInt(it, 0).takeIf { v -> v >= 0 } }
     }?.takeIf { it.isNotEmpty() } ?: listOf(3, 4)
@@ -632,7 +677,10 @@ fun parseEntry(o: JSONObject?): EntryLot? {
         category = o.str("category"),
         size = o.str("size"),
         source = o.str("product_source", o.str("source")),
-        remainingQuantity = remaining
+        remainingQuantity = remaining,
+        shortDated = o.bool("short_dated"),
+        deletedAt = o.str("deleted_at"),
+        daysLeft = o.int("days_left")
     )
 }
 
@@ -646,7 +694,10 @@ fun parseEntryResult(raw: JSONObject): EntryResult {
     return EntryResult(
         entry = parseEntry(raw.optJSONObject("entry")),
         inventory = raw.optJSONObject("inventory"),
-        notices = notices
+        notices = notices,
+        entries = raw.optJSONArray("entries")?.objects()?.mapNotNull { parseEntry(it) } ?: emptyList(),
+        shortDated = raw.bool("short_dated"),
+        task = raw.optJSONObject("task")
     )
 }
 
@@ -667,6 +718,22 @@ fun parseStockInfo(raw: JSONObject): StockInfo = StockInfo(
     hasData = raw.bool("has_data"),
     source = raw.str("source")
 )
+
+fun daysUntil(expirationDate: String, today: String): Int? {
+    return try {
+        val exp = LocalDate.parse(expirationDate)
+        val base = LocalDate.parse(today)
+        (exp.toEpochDay() - base.toEpochDay()).toInt()
+    } catch (_: DateTimeParseException) {
+        null
+    }
+}
+
+/** Delivery check-in red warning applies at 8 days or fewer (inclusive, including already expired). */
+fun isShortDatedDate(expirationDate: String, today: String): Boolean {
+    val days = daysUntil(expirationDate.trim(), today.trim()) ?: return false
+    return days <= 8
+}
 
 fun parseExpiryState(expirationDate: String, today: String): ExpiryState {
     val days = try {
@@ -734,6 +801,45 @@ fun groupEntries(entries: List<EntryLot>, today: String): List<GroupedEntry> {
     return out.sortedWith(compareBy({ it.expirationDate }, { it.title.lowercase() }, { it.upc }))
 }
 
+fun shortDateItems(entries: List<EntryLot>, today: String): List<ShortDateItem> {
+    data class Acc(val upc: String, var title: String = "", var brand: String = "", var source: String = "", var units: Int = 0, val dates: MutableSet<String> = LinkedHashSet(), val days: MutableSet<Int> = LinkedHashSet())
+    val acc = LinkedHashMap<String, Acc>()
+    for (e in entries) {
+        if (!e.shortDated) continue
+        if (e.entryMode.lowercase() == "spoilage") continue
+        val qty = max(0, e.quantity - e.thrownAway)
+        if (qty <= 0) continue
+        if (e.upc.isBlank()) continue
+        val a = acc.getOrPut(e.upc) { Acc(e.upc) }
+        if (a.title.isBlank()) a.title = e.title
+        if (a.brand.isBlank()) a.brand = e.brand
+        if (a.source.isBlank()) a.source = e.sourceDb
+        a.units += qty
+        if (e.expirationDate.isNotBlank()) a.dates.add(e.expirationDate)
+        val d = daysUntil(e.expirationDate, today)
+        if (d != null) a.days.add(d)
+    }
+    return acc.values.map {
+        ShortDateItem(it.upc, it.title, it.brand, it.source, it.units, it.dates.toList().sorted(), it.days.toList().sorted())
+    }.sortedWith(compareBy({ it.dates.firstOrNull().orEmpty() }, { it.title.lowercase() }, { it.upc }))
+}
+
+fun shortDateDescription(f: ShortDateItem): String {
+    val dates = f.dates.joinToString(", ")
+    val whenText = when {
+        f.days.isEmpty() -> ""
+        f.days[0] < 0 -> "expired ${kotlin.math.abs(f.days[0])} days ago"
+        f.days[0] == 0 -> "expires today"
+        else -> "expires in ${f.days[0]} day(s)"
+    }
+    val extra = listOf(f.brand, f.sourceDb).filter { it.isNotBlank() }.joinToString(" · ")
+    var line = "${f.title.ifBlank { "(unknown product)" }} — ${f.units} units" +
+        (if (whenText.isNotEmpty()) " ($whenText)" else "") + " — UPC ${f.upc}"
+    if (dates.isNotEmpty()) line += " ($dates)"
+    if (extra.isNotEmpty()) line += " · $extra"
+    return line
+}
+
 fun redFlagItems(groups: List<GroupedEntry>, meta: MetaInfo): List<RedFlagItem> {
     data class Acc(val upc: String, var title: String = "", var brand: String = "", var source: String = "", var units: Int = 0, val dates: MutableSet<String> = LinkedHashSet(), val days: MutableSet<Int> = LinkedHashSet())
     val acc = LinkedHashMap<String, Acc>()
@@ -767,7 +873,12 @@ fun dayBuckets(groups: List<GroupedEntry>, meta: MetaInfo): List<DayBucket> {
     }
 }
 
-fun buildReportText(groups: List<GroupedEntry>, meta: MetaInfo, flags: List<RedFlagItem>): String {
+fun buildReportText(
+    groups: List<GroupedEntry>,
+    meta: MetaInfo,
+    flags: List<RedFlagItem>,
+    shortFlags: List<ShortDateItem> = emptyList()
+): String {
     val sb = StringBuilder()
     sb.append("Spoilage report — ${meta.today} (${meta.tz})\n")
     sb.append("Upcoming expirations (next ${meta.reportDays + 1} days):\n")
@@ -789,6 +900,10 @@ fun buildReportText(groups: List<GroupedEntry>, meta: MetaInfo, flags: List<RedF
             if (f.dates.isNotEmpty()) sb.append(" (${f.dates.joinToString(", ")})")
             sb.append("\n")
         }
+    }
+    if (shortFlags.isNotEmpty()) {
+        sb.append("\n🚩 SHORT-DATED DELIVERY — contact vendor for credit\n")
+        for (f in shortFlags) sb.append("  🚩 ${shortDateDescription(f)}\n")
     }
     return sb.toString().trimEnd()
 }
