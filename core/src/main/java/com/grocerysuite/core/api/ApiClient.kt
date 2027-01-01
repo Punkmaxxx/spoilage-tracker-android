@@ -121,6 +121,36 @@ class ApiClient(
         return result.json ?: JSONObject()
     }
 
+    /** Fetch a plain-text/file response (CoPOS exports return tab-delimited text, not JSON). */
+    suspend fun executeText(method: String, path: String, body: JSONObject? = null): String = withContext(Dispatchers.IO) {
+        val m = method.uppercase()
+        val cleanPath = path.trimStart('/')
+        val requestBody = if (m == "GET") null else (body ?: JSONObject()).toString().toRequestBody(JSON)
+        val request = Request.Builder()
+            .url(buildUrl(path))
+            .method(m, requestBody)
+            .header("Accept", "text/plain, text/tab-separated-values, */*")
+            .build()
+        val response = try {
+            http.newCall(request).execute()
+        } catch (io: IOException) {
+            throw NetworkException("Could not reach the server: ${io.message ?: "network error"}", io)
+        }
+        response.use { res ->
+            val text = res.body?.string().orEmpty()
+            if (res.code == 401 && cleanPath != "api/login" && cleanPath != "api/session") {
+                onUnauthorized?.invoke()
+            }
+            if (res.code !in 200..299) {
+                val json = try { if (text.isBlank()) null else JSONObject(text) } catch (_: Exception) { null }
+                val errCode = json?.str("error") ?: ""
+                val msg = json?.str("message").orEmpty().ifBlank { errCode.ifBlank { "Request failed (${res.code})" } }
+                throw ApiException(res.code, errCode, msg, json)
+            }
+            text
+        }
+    }
+
     suspend fun loginRaw(username: String, password: String): JSONObject =
         execute("POST", "api/login", JSONObject().put("username", username).put("password", password))
 
